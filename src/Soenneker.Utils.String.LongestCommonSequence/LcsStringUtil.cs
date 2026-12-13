@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Buffers;
 using System.Diagnostics.Contracts;
 
@@ -68,6 +69,12 @@ public static class LcsStringUtil
             return prefix + suffix;
 
         rows = rows[..(rows.Length - suffix)];
+        if (columns.Length is >= 4 and <= 1024 && System.Text.Ascii.IsValid(columns))
+        {
+            int middle = columns.Length <= 64 ? ShortAsciiLength(rows, columns) : BlockAsciiLength(rows, columns);
+            return prefix + middle + suffix;
+        }
+
         int rowLength = columns.Length + 1;
         int[]? rented = null;
         Span<int> row = rowLength <= 256 ? stackalloc int[rowLength] : (rented = ArrayPool<int>.Shared.Rent(rowLength)).AsSpan(0, rowLength);
@@ -81,6 +88,75 @@ public static class LcsStringUtil
         {
             if (rented is not null)
                 ArrayPool<int>.Shared.Return(rented);
+        }
+    }
+
+    private static int ShortAsciiLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns)
+    {
+        Span<ulong> matches = stackalloc ulong[128];
+        matches.Clear();
+        for (int j = 0; j < columns.Length; j++)
+            matches[columns[j]] |= 1UL << j;
+
+        // Each set bit marks a column where the LCS length increases by one.
+        // Subtraction finds the first available match in each interval between increases.
+        ulong increases = 0;
+        foreach (char character in rows)
+        {
+            if (character >= matches.Length)
+                continue;
+
+            ulong candidates = increases | matches[character];
+            ulong starts = (increases << 1) | 1;
+            increases = candidates & ~unchecked(candidates - starts);
+        }
+
+        return BitOperations.PopCount(increases);
+    }
+
+    private static int BlockAsciiLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns)
+    {
+        int blocks = (columns.Length + 63) / 64;
+        int length = 128 * blocks;
+        ulong[] rented = ArrayPool<ulong>.Shared.Rent(length);
+        try
+        {
+            Span<ulong> matches = rented.AsSpan(0, length);
+            matches.Clear();
+            for (int j = 0; j < columns.Length; j++)
+                matches[columns[j] * blocks + (j >> 6)] |= 1UL << (j & 63);
+
+            Span<ulong> increases = stackalloc ulong[blocks];
+            increases.Clear();
+            foreach (char character in rows)
+            {
+                if (character >= 128)
+                    continue;
+
+                // Apply the same bit recurrence across words, propagating shift and subtraction separately.
+                int offset = character * blocks;
+                ulong shift = 1;
+                ulong borrow = 0;
+                for (int block = 0; block < blocks; block++)
+                {
+                    ulong previous = increases[block];
+                    ulong candidates = previous | matches[offset + block];
+                    ulong starts = (previous << 1) | shift;
+                    shift = previous >> 63;
+                    UInt128 difference = unchecked((UInt128)candidates - starts - borrow);
+                    borrow = (ulong)(difference >> 127);
+                    increases[block] = candidates & ~unchecked((ulong)difference);
+                }
+            }
+
+            int result = 0;
+            foreach (ulong word in increases)
+                result += BitOperations.PopCount(word);
+            return result;
+        }
+        finally
+        {
+            ArrayPool<ulong>.Shared.Return(rented, clearArray: true);
         }
     }
 

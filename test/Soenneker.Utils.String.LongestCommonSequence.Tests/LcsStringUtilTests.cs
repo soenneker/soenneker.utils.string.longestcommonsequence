@@ -12,6 +12,22 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments(63)]
+    [Arguments(64)]
+    [Arguments(65)]
+    [Arguments(128)]
+    [Arguments(129)]
+    [Arguments(1024)]
+    [Arguments(1025)]
+    public void Similarity_matches_full_row_across_word_boundaries(int width)
+    {
+        string columns = "a" + new string('b', width - 2) + "c";
+        string rows = "\u00e9" + new string('b', width / 2) + "a" + new string('b', width / 2) + "d";
+        int length = LcsStringUtil.CalculateSimilarityArray(rows, columns)[^1];
+        LcsStringUtil.CalculateSimilarity(rows, columns).Should().Be((double)length / rows.Length);
+    }
+
+    [Test]
     [Arguments("", "", 1)]
     [Arguments("abc", "", 0)]
     [Arguments("", "xyz", 0)]
