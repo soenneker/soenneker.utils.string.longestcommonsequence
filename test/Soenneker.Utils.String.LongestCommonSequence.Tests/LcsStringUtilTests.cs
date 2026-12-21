@@ -12,6 +12,49 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments(17)]
+    [Arguments(24)]
+    [Arguments(32)]
+    [Arguments(33)]
+    [Arguments(48)]
+    [Arguments(64)]
+    [Arguments(65)]
+    [Arguments(127)]
+    [Arguments(128)]
+    [Arguments(129)]
+    [Arguments(513)]
+    public void Mixed_alphabets_match_the_reference_row(int length)
+    {
+        // The last five symbols share a lookup slot. Include NUL and unpaired UTF-16 code units.
+        foreach (string alphabet in new[] { "abcd", "a\0\u00e9\u03a9\ud800", "\0\u0081\u0102\u0183\u0204" })
+        {
+            var random = new System.Random(length);
+            string Make() => string.Create(length, alphabet, (result, chars) =>
+            {
+                for (int i = 0; i < result.Length; i++)
+                    result[i] = chars[random.Next(chars.Length)];
+            });
+
+            string first = "!" + Make() + "?";
+            string second = Make();
+            var row = new int[length + 1];
+            foreach (char c in first)
+            {
+                int diagonal = row[0];
+                for (int j = 1; j <= length; j++)
+                {
+                    int above = row[j];
+                    row[j] = c == second[j - 1] ? diagonal + 1 : System.Math.Max(above, row[j - 1]);
+                    diagonal = above;
+                }
+            }
+
+            LcsStringUtil.CalculateSimilarityArray(first, second).Should().Equal(row);
+            LcsStringUtil.CalculateSimilarity(first, second).Should().Be((double)row[^1] / first.Length);
+        }
+    }
+
+    [Test]
     [Arguments(3)]
     [Arguments(8)]
     [Arguments(16)]

@@ -29,8 +29,12 @@ public static class LcsStringUtil
         if (m >= 8 && n is >= 4 and <= 64)
         {
             ulong increases = ShortIncreases(str1, str2);
+            int total = 0;
             for (int i = 0; i < n; i++)
-                lcsRow[i + 1] = lcsRow[i] + (int)((increases >> i) & 1);
+            {
+                total += (int)((increases >> i) & 1);
+                lcsRow[i + 1] = total;
+            }
         }
         else if (m >= 16 && n > 64)
             BlockLength(str1, str2, System.Text.Ascii.IsValid(str2), lcsRow);
@@ -70,10 +74,11 @@ public static class LcsStringUtil
         int prefix = rows.CommonPrefixLength(columns);
         rows = rows[prefix..];
         columns = columns[prefix..];
-        int suffix = 0;
-        while (suffix < columns.Length && rows[^(suffix + 1)] == columns[^(suffix + 1)])
-            suffix++;
+        // The first remaining characters differ. A matching tail means exactly one substitution.
+        if (rows.Length == columns.Length && columns.Length >= 8 && rows[^1] == columns[^1] && rows[1..].SequenceEqual(columns[1..]))
+            return first.Length - 1;
 
+        int suffix = !columns.IsEmpty && rows[^1] == columns[^1] ? CommonSuffix(rows, columns) : 0;
         columns = columns[..(columns.Length - suffix)];
         if (columns.IsEmpty)
             return prefix + suffix;
@@ -122,6 +127,19 @@ public static class LcsStringUtil
                 Advance(equal.ExtractMostSignificantBits() & valid);
             }
         }
+        else if (Vector512.IsHardwareAccelerated && pattern.Length <= Vector512<ushort>.Count)
+        {
+            Span<char> buffer = stackalloc char[Vector512<ushort>.Count];
+            buffer.Clear();
+            pattern.CopyTo(buffer);
+            var units = Vector512.Create(MemoryMarshal.Cast<char, ushort>(buffer));
+            ulong valid = (1UL << pattern.Length) - 1;
+            foreach (char character in text)
+            {
+                var equal = Vector512.Equals(units, Vector512.Create((ushort)character));
+                Advance(equal.ExtractMostSignificantBits() & valid);
+            }
+        }
         else if (System.Text.Ascii.IsValid(pattern))
         {
             Span<ulong> matches = stackalloc ulong[128];
@@ -137,8 +155,24 @@ public static class LcsStringUtil
             Span<char> tail = stackalloc char[64];
             tail.Clear();
             pattern.CopyTo(tail);
-            foreach (char character in text)
-                Advance(MatchBlock(pattern, tail, 0, character));
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var lower = Vector512.Create(MemoryMarshal.Cast<char, ushort>(tail));
+                var upper = Vector512.Create(MemoryMarshal.Cast<char, ushort>(tail[32..]));
+                ulong valid = ulong.MaxValue >> (64 - pattern.Length);
+                foreach (char character in text)
+                {
+                    Vector512<ushort> target = Vector512.Create((ushort)character);
+                    ulong lo = Vector512.Equals(lower, target).ExtractMostSignificantBits();
+                    ulong hi = Vector512.Equals(upper, target).ExtractMostSignificantBits();
+                    Advance((lo | (hi << 32)) & valid);
+                }
+            }
+            else
+            {
+                foreach (char character in text)
+                    Advance(MatchBlock(pattern, tail, 0, character));
+            }
         }
 
         return increases;
@@ -147,19 +181,41 @@ public static class LcsStringUtil
     private static int BlockLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns, bool ascii, Span<int> output = default)
     {
         int blocks = (columns.Length + 63) / 64;
-        // Bound the lookup table to 1 MiB. For Unicode or very long patterns, compare
-        // UTF-16 code units directly instead of allocating a mask per possible character.
-        int maskLength = ascii && blocks <= 1024 ? 128 * blocks : 0;
-        ulong[] rented = ArrayPool<ulong>.Shared.Rent(maskLength + blocks);
+        if (blocks == 2)
+            return TwoBlockLength(rows, columns, ascii, output);
+
+        // Use one mask row per distinct code unit. Fall back to direct comparisons
+        // if probing fails or the pattern exceeds 1024 blocks.
+        Span<int> symbols = stackalloc int[128];
+        Span<int> offsets = stackalloc int[128];
+        int alphabetSize = !ascii && blocks is >= 3 and <= 1024 ? MapSymbols(columns, symbols, offsets, blocks) : 0;
+        bool mapped = alphabetSize != 0;
+        if (ascii && blocks <= 1024)
+        {
+            offsets.Fill(-1);
+            foreach (char c in columns)
+            {
+                if (offsets[c] < 0)
+                    offsets[c] = alphabetSize++ * blocks;
+            }
+        }
+
+        int maskLength = alphabetSize * blocks;
+        int length = maskLength + blocks;
+        ulong[]? rented = null;
+        Span<ulong> buffer = length <= 256 ? stackalloc ulong[length] : (rented = ArrayPool<ulong>.Shared.Rent(length));
         try
         {
-            Span<ulong> masks = rented.AsSpan(0, maskLength);
+            Span<ulong> masks = buffer.Slice(0, maskLength);
             Span<char> tail = stackalloc char[64];
             if (!masks.IsEmpty)
             {
                 masks.Clear();
                 for (int i = 0; i < columns.Length; i++)
-                    masks[columns[i] * blocks + (i >> 6)] |= 1UL << (i & 63);
+                {
+                    int slot = mapped ? SymbolSlot(columns[i], symbols) : columns[i];
+                    masks[offsets[slot] + (i >> 6)] |= 1UL << (i & 63);
+                }
             }
             else if ((columns.Length & 63) != 0)
             {
@@ -167,23 +223,30 @@ public static class LcsStringUtil
                 columns[(columns.Length & ~63)..].CopyTo(tail);
             }
 
-            Span<ulong> increases = rented.AsSpan(maskLength, blocks);
+            Span<ulong> increases = buffer.Slice(maskLength, blocks);
             increases.Clear();
             foreach (char character in rows)
             {
-                if (!masks.IsEmpty && character >= 128)
+                int offset = -1;
+                if (mapped)
+                {
+                    int slot = SymbolSlot(character, symbols);
+                    if (symbols[slot] == character + 1)
+                        offset = offsets[slot];
+                }
+                else if (!masks.IsEmpty && character < 128)
+                    offset = offsets[character];
+
+                if (offset < 0 && !masks.IsEmpty)
                     continue;
 
-                // Apply the same bit recurrence across words, propagating shift and subtraction separately.
-                int offset = character * blocks;
                 ulong shift = 1;
                 ulong borrow = 0;
+                ReadOnlySpan<ulong> matches = offset < 0 ? default : masks.Slice(offset, blocks);
                 for (int block = 0; block < blocks; block++)
                 {
                     ulong previous = increases[block];
-                    ulong equal = masks.IsEmpty
-                        ? MatchBlock(columns, tail, block, character)
-                        : masks[offset + block];
+                    ulong equal = matches.IsEmpty ? MatchBlock(columns, tail, block, character) : matches[block];
                     ulong candidates = previous | equal;
                     ulong starts = (previous << 1) | shift;
                     shift = previous >> 63;
@@ -196,9 +259,13 @@ public static class LcsStringUtil
             if (!output.IsEmpty)
             {
                 // Prefix sums of the increase bits reconstruct the complete final row.
+                int total = 0;
                 for (int i = 0; i < columns.Length; i++)
-                    output[i + 1] = output[i] + (int)((increases[i >> 6] >> (i & 63)) & 1);
-                return output[^1];
+                {
+                    total += (int)((increases[i >> 6] >> (i & 63)) & 1);
+                    output[i + 1] = total;
+                }
+                return total;
             }
 
             int result = 0;
@@ -208,7 +275,8 @@ public static class LcsStringUtil
         }
         finally
         {
-            ArrayPool<ulong>.Shared.Return(rented, clearArray: true);
+            if (rented is not null)
+                ArrayPool<ulong>.Shared.Return(rented, clearArray: true);
         }
     }
 
@@ -239,6 +307,124 @@ public static class LcsStringUtil
         return similarity * 100;
     }
 
+    private static int TwoBlockLength(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern, bool ascii, Span<int> output)
+    {
+        Span<UInt128> masks = stackalloc UInt128[128];
+        Span<char> tail = stackalloc char[64];
+        if (ascii)
+        {
+            masks.Clear();
+            for (int i = 0; i < pattern.Length; i++)
+                masks[pattern[i]] |= (UInt128)1 << i;
+        }
+        else if (pattern.Length < 128)
+        {
+            tail.Clear();
+            pattern[64..].CopyTo(tail);
+        }
+
+        UInt128 increases = 0;
+        foreach (char character in text)
+        {
+            UInt128 equal = ascii
+                ? character < 128 ? masks[character] : 0
+                : ((UInt128)MatchBlock(pattern, tail, 1, character) << 64) | MatchBlock(pattern, tail, 0, character);
+            UInt128 candidates = increases | equal;
+            UInt128 starts = (increases << 1) | 1;
+            increases = candidates & ~unchecked(candidates - starts);
+        }
+
+        if (output.IsEmpty)
+            return (int)UInt128.PopCount(increases);
+
+        int total = 0;
+        for (int i = 0; i < pattern.Length; i++)
+        {
+            total += (int)((increases >> i) & 1);
+            output[i + 1] = total;
+        }
+        return total;
+    }
+
+    private static int SymbolSlot(char value, ReadOnlySpan<int> symbols)
+    {
+        // Store value + 1 so NUL stays distinct from an empty slot.
+        int slot = (value ^ (value >> 7)) & 127;
+        for (int probe = 0; probe < 3 && symbols[slot] != 0 && symbols[slot] != value + 1; probe++)
+            slot = (slot + 1) & 127;
+
+        return slot;
+    }
+
+    private static int MapSymbols(ReadOnlySpan<char> pattern, Span<int> symbols, Span<int> offsets, int blocks)
+    {
+        // Assign consecutive mask rows so a small alphabet rents only the rows it uses.
+        int count = 0;
+        symbols.Clear();
+        foreach (char value in pattern)
+        {
+            int slot = SymbolSlot(value, symbols);
+            if (symbols[slot] == value + 1)
+                continue;
+            if (symbols[slot] != 0)
+                return 0;
+
+            symbols[slot] = value + 1;
+            offsets[slot] = count++ * blocks;
+        }
+
+        return count;
+    }
+
+    private static int CommonSuffix(ReadOnlySpan<char> left, ReadOnlySpan<char> right)
+    {
+        int length = Math.Min(left.Length, right.Length);
+        int matched = 0;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            while (length - matched >= 32)
+            {
+                var a = Vector512.Create(MemoryMarshal.Cast<char, ushort>(left[^(matched + 32)..]));
+                var b = Vector512.Create(MemoryMarshal.Cast<char, ushort>(right[^(matched + 32)..]));
+                uint different = ~(uint)Vector512.Equals(a, b).ExtractMostSignificantBits();
+                if (different != 0)
+                    return matched + BitOperations.LeadingZeroCount(different);
+
+                matched += 32;
+            }
+        }
+
+        if (Vector256.IsHardwareAccelerated)
+        {
+            while (length - matched >= 16)
+            {
+                var a = Vector256.Create(MemoryMarshal.Cast<char, ushort>(left[^(matched + 16)..]));
+                var b = Vector256.Create(MemoryMarshal.Cast<char, ushort>(right[^(matched + 16)..]));
+                uint different = Vector256.Equals(a, b).ExtractMostSignificantBits() ^ 0xffffu;
+                if (different != 0)
+                    return matched + BitOperations.LeadingZeroCount(different) - 16;
+
+                matched += 16;
+            }
+        }
+
+        if (Vector128.IsHardwareAccelerated && length - matched >= 8)
+        {
+            var a = Vector128.Create(MemoryMarshal.Cast<char, ushort>(left[^(matched + 8)..]));
+            var b = Vector128.Create(MemoryMarshal.Cast<char, ushort>(right[^(matched + 8)..]));
+            uint different = Vector128.Equals(a, b).ExtractMostSignificantBits() ^ 0xffu;
+            if (different != 0)
+                return matched + BitOperations.LeadingZeroCount(different) - 24;
+
+            matched += 8;
+        }
+
+        while (matched < length && left[^(matched + 1)] == right[^(matched + 1)])
+            matched++;
+
+        return matched;
+    }
+
     private static ulong MatchBlock(ReadOnlySpan<char> pattern, ReadOnlySpan<char> tail, int block, char character)
     {
         int offset = block * 64;
@@ -252,12 +438,10 @@ public static class LcsStringUtil
             return matches;
         }
 
-        Vector256<ushort> target = Vector256.Create((ushort)character);
-        for (int i = 0; i < 64; i += Vector256<ushort>.Count)
-        {
-            Vector256<ushort> equal = Vector256.Equals(Vector256.Create(units[i..]), target);
-            matches |= (ulong)equal.ExtractMostSignificantBits() << i;
-        }
+        Vector512<ushort> target = Vector512.Create((ushort)character);
+        ulong lower = Vector512.Equals(Vector512.Create(units), target).ExtractMostSignificantBits();
+        ulong upper = Vector512.Equals(Vector512.Create(units[32..]), target).ExtractMostSignificantBits();
+        matches = lower | (upper << 32);
 
         // Padding cannot match, even when the input contains a null character.
         return remaining < 64 ? matches & (ulong.MaxValue >> (64 - remaining)) : matches;
