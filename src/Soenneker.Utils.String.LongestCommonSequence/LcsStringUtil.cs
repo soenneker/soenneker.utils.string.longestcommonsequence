@@ -26,7 +26,13 @@ public static class LcsStringUtil
 
         var lcsRow = new int[n + 1];
 
-        if (m >= 16 && n >= 16)
+        if (m >= 8 && n is >= 4 and <= 64)
+        {
+            ulong increases = ShortIncreases(str1, str2);
+            for (int i = 0; i < n; i++)
+                lcsRow[i + 1] = lcsRow[i] + (int)((increases >> i) & 1);
+        }
+        else if (m >= 16 && n > 64)
             BlockLength(str1, str2, System.Text.Ascii.IsValid(str2), lcsRow);
         else if (m != 0 && n != 0)
             FillRow(str1, str2, lcsRow);
@@ -73,52 +79,69 @@ public static class LcsStringUtil
             return prefix + suffix;
 
         rows = rows[..(rows.Length - suffix)];
-        if (columns.Length >= 4)
-        {
-            bool ascii = System.Text.Ascii.IsValid(columns);
-            if (ascii && columns.Length <= 64)
-                return prefix + ShortAsciiLength(rows, columns) + suffix;
-            if (ascii || columns.Length >= 16)
-                return prefix + BlockLength(rows, columns, ascii) + suffix;
-        }
+        if (columns.Length == 1)
+            return prefix + suffix + (rows.Contains(columns[0]) ? 1 : 0);
 
-        int rowLength = columns.Length + 1;
-        int[]? rented = null;
-        Span<int> row = rowLength <= 256 ? stackalloc int[rowLength] : (rented = ArrayPool<int>.Shared.Rent(rowLength)).AsSpan(0, rowLength);
-        try
+        if (columns.Length <= 3 && rows.Length <= 16)
         {
+            Span<int> row = stackalloc int[columns.Length + 1];
             row.Clear();
             FillRow(rows, columns, row);
             return prefix + row[^1] + suffix;
         }
-        finally
-        {
-            if (rented is not null)
-                ArrayPool<int>.Shared.Return(rented);
-        }
+
+        if (columns.Length <= 64)
+            return prefix + BitOperations.PopCount(ShortIncreases(rows, columns)) + suffix;
+
+        return prefix + BlockLength(rows, columns, System.Text.Ascii.IsValid(columns)) + suffix;
     }
 
-    private static int ShortAsciiLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns)
+    // A pattern of up to 64 UTF-16 code units fits in one word.
+    private static ulong ShortIncreases(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
     {
-        Span<ulong> matches = stackalloc ulong[128];
-        matches.Clear();
-        for (int j = 0; j < columns.Length; j++)
-            matches[columns[j]] |= 1UL << j;
-
         // Each set bit marks a column where the LCS length increases by one.
-        // Subtraction finds the first available match in each interval between increases.
         ulong increases = 0;
-        foreach (char character in rows)
-        {
-            if (character >= matches.Length)
-                continue;
 
-            ulong candidates = increases | matches[character];
+        void Advance(ulong equal)
+        {
+            ulong candidates = increases | equal;
             ulong starts = (increases << 1) | 1;
             increases = candidates & ~unchecked(candidates - starts);
         }
 
-        return BitOperations.PopCount(increases);
+        if (Vector256.IsHardwareAccelerated && pattern.Length <= Vector256<ushort>.Count)
+        {
+            Span<char> buffer = stackalloc char[Vector256<ushort>.Count];
+            buffer.Clear();
+            pattern.CopyTo(buffer);
+            var units = Vector256.Create(MemoryMarshal.Cast<char, ushort>(buffer));
+            uint valid = (1u << pattern.Length) - 1;
+            foreach (char character in text)
+            {
+                var equal = Vector256.Equals(units, Vector256.Create((ushort)character));
+                Advance(equal.ExtractMostSignificantBits() & valid);
+            }
+        }
+        else if (System.Text.Ascii.IsValid(pattern))
+        {
+            Span<ulong> matches = stackalloc ulong[128];
+            matches.Clear();
+            for (int i = 0; i < pattern.Length; i++)
+                matches[pattern[i]] |= 1UL << i;
+
+            foreach (char character in text)
+                Advance(character < matches.Length ? matches[character] : 0);
+        }
+        else
+        {
+            Span<char> tail = stackalloc char[64];
+            tail.Clear();
+            pattern.CopyTo(tail);
+            foreach (char character in text)
+                Advance(MatchBlock(pattern, tail, 0, character));
+        }
+
+        return increases;
     }
 
     private static int BlockLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns, bool ascii, Span<int> output = default)

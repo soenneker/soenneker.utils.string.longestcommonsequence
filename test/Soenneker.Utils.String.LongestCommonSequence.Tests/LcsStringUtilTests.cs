@@ -12,7 +12,12 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments(3)]
+    [Arguments(8)]
+    [Arguments(16)]
+    [Arguments(17)]
     [Arguments(63)]
+    [Arguments(64)]
     [Arguments(65)]
     [Arguments(1027)]
     public void Unicode_and_null_characters_do_not_match_block_padding(int length)
