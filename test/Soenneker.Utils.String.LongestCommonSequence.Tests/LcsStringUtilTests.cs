@@ -12,6 +12,24 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments(0, 130)]
+    [Arguments(3, 3)]
+    [Arguments(32, 64)]
+    [Arguments(90, 90)]
+    [Arguments(200, 201)]
+    public void CalculateSimilarityArray_preserves_scores_after_shared_prefix(int left, int right)
+    {
+        string prefix = new string('x', 160);
+        int[] scores = LcsStringUtil.CalculateSimilarityArray(prefix + new string('a', left), prefix + "b" + new string('a', right));
+
+        for (int i = 0; i <= prefix.Length; i++)
+            scores[i].Should().Be(i);
+
+        for (int i = 0; i <= right; i++)
+            scores[prefix.Length + 1 + i].Should().Be(prefix.Length + System.Math.Min(i, left));
+    }
+
+    [Test]
     [Arguments(129)]
     [Arguments(513)]
     public void Interleaved_characters_and_a_missing_symbol_match_expected_scores(int length)

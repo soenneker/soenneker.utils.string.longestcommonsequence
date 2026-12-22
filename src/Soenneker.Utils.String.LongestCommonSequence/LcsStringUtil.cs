@@ -26,11 +26,8 @@ public static class LcsStringUtil
 
         var lcsRow = new int[n + 1];
 
-        if (n > 128 && m >= n && IsSubsequence(str1, str2))
-        {
-            for (int i = 1; i <= n; i++)
-                lcsRow[i] = i;
-        }
+        if (n > 128 && m >= 16)
+            FillLongScores(str1, str2, lcsRow);
         else if (m >= 8 && n is >= 4 and <= 64)
         {
             ulong increases = ShortIncreases(str1, str2);
@@ -47,6 +44,43 @@ public static class LcsStringUtil
             FillRow(str1, str2, lcsRow);
 
         return lcsRow;
+    }
+
+    private static void FillLongScores(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns, Span<int> scores)
+    {
+        // Every prefix past the shared run has an optimal alignment that includes it.
+        int prefix = rows.CommonPrefixLength(columns);
+        rows = rows[prefix..];
+        columns = columns[prefix..];
+        int m = rows.Length;
+        int n = columns.Length;
+        int matched = m > n && IsSubsequence(rows, columns) ? scores.Length - 1 : prefix;
+        if (matched > 0)
+            FillPrefix(scores[..(matched + 1)]);
+
+        if (matched == scores.Length - 1)
+            return;
+
+        Span<int> output = scores[prefix..];
+        if (m >= 16 && n > 64)
+            BlockLength(rows, columns, System.Text.Ascii.IsValid(columns), output);
+        else if (m >= 8 && n is >= 4 and <= 64)
+        {
+            ulong increases = ShortIncreases(rows, columns);
+            int total = prefix;
+            for (int i = 0; i < n; i++)
+            {
+                total += (int)((increases >> i) & 1);
+                output[i + 1] = total;
+            }
+        }
+        else
+        {
+            if (prefix != 0)
+                output.Fill(prefix);
+            if (m != 0)
+                FillRow(rows, columns, output);
+        }
     }
 
     /// <summary>
@@ -67,6 +101,25 @@ public static class LcsStringUtil
         double similarity = (double)lcsLength / Math.Max(s1.Length, s2.Length);
 
         return similarity;
+    }
+
+    private static void FillPrefix(Span<int> scores)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && scores.Length >= Vector<int>.Count)
+        {
+            Vector<int> values = Vector<int>.Indices;
+            var step = new Vector<int>(Vector<int>.Count);
+            do
+            {
+                values.CopyTo(scores[i..]);
+                values += step;
+                i += Vector<int>.Count;
+            } while (i <= scores.Length - Vector<int>.Count);
+        }
+
+        for (; i < scores.Length; i++)
+            scores[i] = i;
     }
 
     private static int CalculateLength(string first, string second)
@@ -267,7 +320,7 @@ public static class LcsStringUtil
             if (!output.IsEmpty)
             {
                 // Prefix sums of the increase bits reconstruct the complete final row.
-                int total = 0;
+                int total = output[0];
                 for (int i = 0; i < columns.Length; i++)
                 {
                     total += (int)((increases[i >> 6] >> (i & 63)) & 1);
@@ -292,7 +345,7 @@ public static class LcsStringUtil
     {
         foreach (char character in first)
         {
-            int diagonal = 0;
+            int diagonal = row[0];
             for (int j = 1; j < row.Length; j++)
             {
                 int above = row[j];
@@ -345,7 +398,7 @@ public static class LcsStringUtil
         if (output.IsEmpty)
             return (int)UInt128.PopCount(increases);
 
-        int total = 0;
+        int total = output[0];
         for (int i = 0; i < pattern.Length; i++)
         {
             total += (int)((increases >> i) & 1);
