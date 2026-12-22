@@ -12,6 +12,58 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    public void Prefix_scores_can_use_matches_later_in_the_first_string()
+    {
+        string prefix = new string('x', 137);
+        string tail = new string('z', 1024);
+        string left = prefix + "abc" + tail + "b";
+        string right = prefix + "bac" + tail + "!";
+        int[] scores = LcsStringUtil.CalculateSimilarityArray(left, right);
+        scores[prefix.Length + 1].Should().Be(prefix.Length + 1);
+        scores[prefix.Length + 2].Should().Be(prefix.Length + 1);
+        scores[prefix.Length + 3].Should().Be(prefix.Length + 2);
+        scores[^2].Should().Be(prefix.Length + 2 + tail.Length);
+        scores[^1].Should().Be(scores[^2]);
+    }
+
+    [Test]
+    public void Repeated_columns_plateau_at_the_available_matches()
+    {
+        string prefix = new string('p', 40);
+        string left = prefix + "b" + new string('a', 300) + "c";
+        string right = prefix + new string('a', 512);
+        int[] scores = LcsStringUtil.CalculateSimilarityArray(left, right);
+        for (int i = 0; i < scores.Length; i++)
+            scores[i].Should().Be(System.Math.Min(i, 340));
+    }
+
+    [Test]
+    [Arguments(256)]
+    [Arguments(512)]
+    [Arguments(1024)]
+    [Arguments(4096)]
+    public void Distributed_edits_preserve_every_prefix_score(int length)
+    {
+        string left = new string('a', length);
+        char[] changed = left.ToCharArray();
+        changed[0] = 'b';
+        changed[length / 2] = 'c';
+        changed[^1] = 'd';
+        string right = new string(changed);
+        int[] scores = LcsStringUtil.CalculateSimilarityArray(left, right);
+        int expected = 0;
+        for (int i = 0; i < length; i++)
+        {
+            if (changed[i] == 'a')
+                expected++;
+            scores[i + 1].Should().Be(expected);
+        }
+
+        LcsStringUtil.CalculateSimilarity(left, right).Should().Be((double)expected / length);
+        LcsStringUtil.CalculateSimilarity(right, left).Should().Be((double)expected / length);
+    }
+
+    [Test]
     [Arguments(0, 130)]
     [Arguments(3, 3)]
     [Arguments(32, 64)]

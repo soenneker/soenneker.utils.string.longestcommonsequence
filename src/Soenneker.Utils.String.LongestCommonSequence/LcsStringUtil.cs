@@ -54,6 +54,19 @@ public static class LcsStringUtil
         columns = columns[prefix..];
         int m = rows.Length;
         int n = columns.Length;
+        // Every matching row character advances one prefix until the repeated column value runs out.
+        if (n >= 256 && m >= 16 && columns[0] == columns[^1] && !columns.ContainsAnyExcept(columns[0]))
+        {
+            int end = prefix + Math.Min(n, rows.Count(columns[0]));
+            if (end > 0)
+            {
+                FillPrefix(scores[..(end + 1)]);
+                scores[(end + 1)..].Fill(end);
+            }
+
+            return;
+        }
+
         int matched = m > n && IsSubsequence(rows, columns) ? scores.Length - 1 : prefix;
         if (matched > 0)
             FillPrefix(scores[..(matched + 1)]);
@@ -62,6 +75,9 @@ public static class LcsStringUtil
             return;
 
         Span<int> output = scores[prefix..];
+        if (n >= 256 && Math.Abs(m - n) <= 8 && TryNearScores(rows, columns, output))
+            return;
+
         if (m >= 16 && n > 64)
             BlockLength(rows, columns, System.Text.Ascii.IsValid(columns), output);
         else if (m >= 8 && n is >= 4 and <= 64)
@@ -81,6 +97,80 @@ public static class LcsStringUtil
             if (m != 0)
                 FillRow(rows, columns, output);
         }
+    }
+
+    // ends[k] is the earliest row position after matching this prefix with at most k columns omitted.
+    // The smallest feasible k gives the exact prefix score. The edit search bounds the number of positions to track.
+    private static bool TryNearScores(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns, Span<int> output)
+    {
+        int length = TryNearLength(rows, columns, Math.Clamp(columns.Length / 128, 4, 16));
+        if (length < 0)
+            return false;
+
+        int omissions = columns.Length - length;
+        // The number of omissions never decreases. Once it reaches the final count,
+        // all remaining columns must increase the score.
+        Span<int> ends = stackalloc int[omissions];
+        ends.Clear();
+        int skipped = 0;
+        int j = 0;
+        int prefix = output[0];
+        for (; j < columns.Length && skipped + 1 < omissions; j++)
+        {
+            char c = columns[j];
+            for (int k = omissions - 1; k >= skipped; k--)
+            {
+                int pos = ends[k];
+                int stop = k == skipped ? rows.Length + 1 : ends[k - 1];
+                // Skipping c already reaches stop. Search only where a match could improve it.
+                if (pos < stop && pos < rows.Length)
+                {
+                    if (rows[pos] == c)
+                    {
+                        ends[k] = pos + 1;
+                        continue;
+                    }
+
+                    int next = rows[pos..Math.Min(stop, rows.Length)].IndexOf(c);
+                    if (next >= 0)
+                        stop = pos + next + 1;
+                }
+
+                ends[k] = stop;
+            }
+
+            if (ends[skipped] > rows.Length)
+                skipped++;
+
+            output[j + 1] = prefix + j + 1 - skipped;
+        }
+
+        if (skipped < omissions)
+        {
+            // Only one more omission is possible. Match greedily to locate it.
+            int pos = ends[skipped];
+            int matched = j;
+            while (matched < columns.Length)
+            {
+                int next = rows[pos..].IndexOf(columns[matched]);
+                if (next < 0)
+                    break;
+
+                pos += next + 1;
+                matched++;
+                int run = rows[pos..].CommonPrefixLength(columns[matched..]);
+                pos += run;
+                matched += run;
+            }
+
+            for (; j < matched; j++)
+                output[j + 1] = prefix + j + 1 - skipped;
+        }
+
+        for (; j < columns.Length; j++)
+            output[j + 1] = prefix + j + 1 - omissions;
+
+        return true;
     }
 
     /// <summary>
@@ -159,7 +249,64 @@ public static class LcsStringUtil
         if (columns.Length <= 64)
             return prefix + BitOperations.PopCount(ShortIncreases(rows, columns)) + suffix;
 
+        if (columns.Length >= 256)
+        {
+            if (columns[0] == columns[^1] && !columns.ContainsAnyExcept(columns[0]))
+                return prefix + suffix + Math.Min(columns.Length, rows.Count(columns[0]));
+
+            int limit = Math.Min(128, rows.Length / 16);
+            if (rows.Length - columns.Length <= limit)
+            {
+                int length = TryNearLength(rows, columns, limit);
+                if (length >= 0)
+                    return prefix + length + suffix;
+            }
+        }
+
         return prefix + BlockLength(rows, columns, System.Text.Ascii.IsValid(columns)) + suffix;
+    }
+
+    // An insertion/deletion path of length d has (m + n - d) / 2 matches.
+    // The shared prefix is already removed, so diagonal zero starts at row zero.
+    private static int TryNearLength(ReadOnlySpan<char> rows, ReadOnlySpan<char> columns, int limit)
+    {
+        int center = limit + 1;
+        Span<int> furthest = stackalloc int[2 * center + 1];
+        furthest[center] = 0;
+        int target = rows.Length - columns.Length;
+        int previous = 0;
+        for (int d = 1; d <= limit; d++)
+        {
+            int best = 0;
+            for (int k = -d; k <= d; k += 2)
+            {
+                int slot = center + k;
+                int row = k == -d ? furthest[slot + 1] :
+                    k == d ? furthest[slot - 1] + 1 : Math.Max(furthest[slot - 1] + 1, furthest[slot + 1]);
+                int column = row - k;
+                if (row < rows.Length && column < columns.Length && rows[row] == columns[column])
+                    row += rows[row..].CommonPrefixLength(columns[column..]);
+
+                if (k == target && row >= rows.Length)
+                    return rows.Length - (d + target) / 2;
+
+                furthest[slot] = row;
+                best = Math.Max(best, row);
+            }
+
+            // Give unrelated strings to the block algorithm before the search fans out.
+            if ((d & 3) == 0)
+            {
+                // After the first few edits, bail out if the best path is too dense
+                // to finish within the length-based budget at its current pace.
+                if (best - previous < 24 || (d >= 8 && best < (d - 1) * 16))
+                    break;
+
+                previous = best;
+            }
+        }
+
+        return -1;
     }
 
     // A pattern of up to 64 UTF-16 code units fits in one word.
