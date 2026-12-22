@@ -26,7 +26,12 @@ public static class LcsStringUtil
 
         var lcsRow = new int[n + 1];
 
-        if (m >= 8 && n is >= 4 and <= 64)
+        if (n > 128 && m >= n && IsSubsequence(str1, str2))
+        {
+            for (int i = 1; i <= n; i++)
+                lcsRow[i] = i;
+        }
+        else if (m >= 8 && n is >= 4 and <= 64)
         {
             ulong increases = ShortIncreases(str1, str2);
             int total = 0;
@@ -86,6 +91,9 @@ public static class LcsStringUtil
         rows = rows[..(rows.Length - suffix)];
         if (columns.Length == 1)
             return prefix + suffix + (rows.Contains(columns[0]) ? 1 : 0);
+
+        if (columns.Length > 128 && rows.Length > columns.Length && IsSubsequence(rows, columns))
+            return second.Length;
 
         if (columns.Length <= 3 && rows.Length <= 16)
         {
@@ -344,6 +352,36 @@ public static class LcsStringUtil
             output[i + 1] = total;
         }
         return total;
+    }
+
+    // Greedily consume matching runs. A hit beyond the remaining length difference
+    // would leave too few characters for the rest of the pattern.
+    private static bool IsSubsequence(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
+    {
+        for (int attempt = 0; attempt < 4 && !pattern.IsEmpty; attempt++)
+        {
+            int skip = text[..(text.Length - pattern.Length + 1)].IndexOf(pattern[0]);
+            if (skip < 0)
+                return false;
+
+            text = text[(skip + 1)..];
+            pattern = pattern[1..];
+            int run = text.CommonPrefixLength(pattern);
+            text = text[run..];
+            pattern = pattern[run..];
+        }
+        // For many small gaps a simple scan costs less than repeated vector searches.
+        int matched = 0;
+        int slack = text.Length - pattern.Length;
+        for (int i = 0; matched < pattern.Length; i++)
+        {
+            if (text[i] == pattern[matched])
+                matched++;
+            else if (--slack < 0)
+                return false;
+        }
+
+        return true;
     }
 
     private static int SymbolSlot(char value, ReadOnlySpan<int> symbols)

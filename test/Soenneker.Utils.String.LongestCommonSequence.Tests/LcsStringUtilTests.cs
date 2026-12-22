@@ -12,6 +12,25 @@ public class LcsStringUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments(129)]
+    [Arguments(513)]
+    public void Interleaved_characters_and_a_missing_symbol_match_expected_scores(int length)
+    {
+        string pattern = new string('a', length / 2) + "\ud800" + new string('b', length - length / 2 - 1);
+        string text = "!" + string.Join("!", pattern.ToCharArray()) + "!";
+        string missing = text.Replace('\ud800', '?');
+
+        LcsStringUtil.CalculateSimilarity(text, pattern).Should().Be((double)length / text.Length);
+        LcsStringUtil.CalculateSimilarity(pattern, text).Should().Be((double)length / text.Length);
+        LcsStringUtil.CalculateSimilarity(missing, pattern).Should().Be((double)(length - 1) / text.Length);
+        LcsStringUtil.CalculateSimilarity(pattern, missing).Should().Be((double)(length - 1) / text.Length);
+
+        int[] row = LcsStringUtil.CalculateSimilarityArray(text, pattern);
+        for (int i = 0; i <= length; i++)
+            row[i].Should().Be(i);
+    }
+
+    [Test]
     [Arguments(17)]
     [Arguments(24)]
     [Arguments(32)]
